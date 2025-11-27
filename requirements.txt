@@ -1,0 +1,8 @@
+dash
+pandas
+numpy
+openpyxl
+plotly
+gunicorn
+SQLAlchemy
+psycopg2-binary
