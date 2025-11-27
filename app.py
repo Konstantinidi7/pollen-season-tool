@@ -7,19 +7,19 @@
 
 
 
-# In[10]:
+# In[1]:
 
 
+import warnings
+import os
 from pathlib import Path
-import os  # пригодится позже
 
-BASE_DIR = Path(__file__).resolve().parent
-data_dir = BASE_DIR / "data"
+import pandas as pd
+import dash
+from dash import Dash, dcc, html, Input, Output, State
+import plotly.graph_objects as go
 
-pollen_path = data_dir / "1995-2024 al_co_be_po_qu.xlsx"
-weather_path = data_dir / "1994-2014 ср сут МОМГУ тра влть осадки.xlsx"
-season_bounds_path = data_dir / "season_bounds.csv"  # временно, потом уйдём от CSV
-
+from sqlalchemy import create_engine, text
 
 # ----- suppress openpyxl header/footer warning -----
 warnings.filterwarnings(
@@ -29,11 +29,96 @@ warnings.filterwarnings(
 )
 
 # ================== PATHS ==================
-pollen_path = r'C:\Users\alink\Downloads\1995-2024 al_co_be_po_qu.xlsx'
-weather_path = r'C:\Users\alink\Downloads\1994-2014 ср сут МОМГУ тра влть осадки.xlsx'
 
-# where to save approved seasons
-season_bounds_path = r'C:\Users\alink\Downloads\season_bounds.csv'
+BASE_DIR = Path(__file__).resolve().parent
+data_dir = BASE_DIR / "data"
+
+# файлы должны лежать в папке data рядом с app.py
+pollen_path = data_dir / '1995-2024 al_co_be_po_qu.xlsx'
+weather_path = data_dir / '1994-2014 ср сут МОМГУ тра влть осадки.xlsx'
+
+# ================== DB SETUP ==================
+
+# если DATABASE_URL задан (на Render) → подключаемся к Postgres
+# если нет → локально создаём seasons.db (SQLite)
+DATABASE_URL = os.environ.get(
+    "DATABASE_URL",
+    f"sqlite:///{BASE_DIR / 'seasons.db'}"
+)
+
+engine = create_engine(DATABASE_URL, future=True)
+
+
+def init_db():
+    """Создаём таблицу seasons, если её ещё нет."""
+    with engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS seasons (
+                species    TEXT    NOT NULL,
+                year       INTEGER NOT NULL,
+                start_date DATE    NOT NULL,
+                end_date   DATE    NOT NULL,
+                PRIMARY KEY (species, year)
+            )
+        """))
+
+
+def species_code(species_name: str) -> str:
+    """Take only species code (first word), e.g. 'ALNU ольха' -> 'ALNU'."""
+    return species_name.split()[0] if species_name else ""
+
+
+def db_load_season_bounds(species_name: str, year: int):
+    """
+    Считать (start_date, end_date) для вида/года из БД.
+    Если ещё не размечено — вернуть (None, None).
+    """
+    sp = species_code(species_name)
+    with engine.begin() as conn:
+        row = conn.execute(
+            text("""
+                SELECT start_date, end_date
+                FROM seasons
+                WHERE species = :s AND year = :y
+            """),
+            {"s": sp, "y": int(year)}
+        ).mappings().first()
+
+    if row:
+        # приводим к pandas.Timestamp, чтобы совпадало с sub['Дата']
+        start = pd.to_datetime(row["start_date"])
+        end = pd.to_datetime(row["end_date"])
+        return start, end
+    return None, None
+
+
+def db_save_season_bounds(species_name: str, year: int,
+                          start_date, end_date):
+    """
+    Записать/обновить сезон в БД.
+    Работает и для Postgres, и для SQLite.
+    """
+    if start_date > end_date:
+        start_date, end_date = end_date, start_date
+
+    sp = species_code(species_name)
+
+    with engine.begin() as conn:
+        conn.execute(
+            text("""
+                INSERT INTO seasons (species, year, start_date, end_date)
+                VALUES (:s, :y, :start, :end)
+                ON CONFLICT (species, year) DO UPDATE
+                SET start_date = EXCLUDED.start_date,
+                    end_date   = EXCLUDED.end_date
+            """),
+            {
+                "s": sp,
+                "y": int(year),
+                "start": start_date.date(),
+                "end": end_date.date(),
+            }
+        )
 
 # ================== LOAD & PREPARE DATA ==================
 
@@ -64,27 +149,6 @@ df = pd.merge(pollen, weather, on='Дата', how='inner')
 # add year column
 df['Год'] = df['Дата'].dt.year
 all_years = sorted(df['Год'].unique().tolist())
-
-
-def species_code(species_name: str) -> str:
-    """Take only species code (first word), e.g. 'ALNU ольха' -> 'ALNU'."""
-    return species_name.split()[0] if species_name else ""
-
-
-def build_all_combos() -> pd.DataFrame:
-    """
-    Base table of all (species, year) combinations in fixed order:
-    ALNU: all years, then BETU: all years, etc.
-    Start/End dates are empty initially.
-    """
-    rows = []
-    for sp in species:
-        code = species_code(sp)
-        for y in all_years:
-            rows.append({'Species': code, 'Year': int(y)})
-    base = pd.DataFrame(rows)
-    return base
-
 
 # ================== HELPER FUNCTIONS ==================
 
@@ -213,42 +277,13 @@ def make_figure(species_name, year, start_idx, end_idx):
 
     return fig, start_date, end_date
 
-
-def save_bounds(species_name, year, start_date, end_date, path):
-    if start_date > end_date:
-        start_date, end_date = end_date, start_date
-
-    sp_code = species_code(species_name)
-    base = build_all_combos()
-
-    try:
-        existing = pd.read_csv(
-            path,
-            parse_dates=['StartDate', 'EndDate'],
-            encoding='cp1251'
-        )
-    except (FileNotFoundError, UnicodeDecodeError, ValueError):
-        existing = pd.DataFrame(columns=['Species', 'Year', 'StartDate', 'EndDate'])
-
-    seasons = base.merge(
-        existing[['Species', 'Year', 'StartDate', 'EndDate']],
-        on=['Species', 'Year'],
-        how='left'
-    )
-
-    mask = (seasons['Species'] == sp_code) & (seasons['Year'] == year)
-    seasons.loc[mask, 'StartDate'] = start_date
-    seasons.loc[mask, 'EndDate'] = end_date
-
-    seasons.to_csv(path, index=False, encoding='cp1251')
-
-
 # ================== DASH APP ==================
 
 app = Dash(__name__)
-server = app.server  # это нужно для Render / gunicorn
+server = app.server  # для gunicorn/Render
 
-# server = app.server  # добавишь, когда будем деплоить на Render
+# создаём таблицу seasons
+init_db()
 
 app.layout = html.Div(
     style={'font-family': 'Arial', 'padding': '20px'},
@@ -290,7 +325,7 @@ app.layout = html.Div(
         html.Div(
             style={
                 'marginTop': '20px',
-                'position': 'relative',   # чтобы центрировать Prev/Next
+                'position': 'relative',
                 'minHeight': '80px'
             },
             children=[
@@ -372,8 +407,7 @@ app.layout = html.Div(
     ]
 )
 
-
-# --- callbacks ---
+# ================== CALLBACKS ==================
 
 @app.callback(
     Output('season-indices-store', 'data'),
@@ -392,31 +426,22 @@ def update_indices(species_name, year, click_data, which_boundary, indices_data)
     ctx = dash.callback_context
     trigger_id = ctx.triggered[0]['prop_id'].split('.')[0] if ctx.triggered else None
 
-    # ИСПРАВЛЕНО: читаем правильные имена колонок StartDate / EndDate
+    # при смене вида/года — пробуем подгрузить границы из БД
     if indices_data is None or trigger_id in ('species-dropdown', 'year-dropdown', None):
         start_idx, end_idx = 0, n - 1
-        try:
-            seasons = pd.read_csv(
-                season_bounds_path,
-                parse_dates=['StartDate', 'EndDate'],
-                encoding='cp1251'
-            )
-            sp_code = species_code(species_name)
-            mask = (seasons['Species'] == sp_code) & (seasons['Year'] == year)
-            if mask.any():
-                row = seasons.loc[mask].iloc[-1]
-                start_date = row['StartDate']
-                end_date = row['EndDate']
-                idx0_list = sub.index[sub['Дата'] == start_date].tolist()
-                idx1_list = sub.index[sub['Дата'] == end_date].tolist()
-                if idx0_list and idx1_list:
-                    i0 = int(idx0_list[0])
-                    i1 = int(idx1_list[0])
-                    start_idx, end_idx = sorted((i0, i1))
-        except (FileNotFoundError, UnicodeDecodeError, ValueError):
-            pass
+
+        start_date_db, end_date_db = db_load_season_bounds(species_name, year)
+        if start_date_db is not None and end_date_db is not None:
+            idx0_list = sub.index[sub['Дата'] == start_date_db].tolist()
+            idx1_list = sub.index[sub['Дата'] == end_date_db].tolist()
+            if idx0_list and idx1_list:
+                i0 = int(idx0_list[0])
+                i1 = int(idx1_list[0])
+                start_idx, end_idx = sorted((i0, i1))
+
         return {'start_idx': start_idx, 'end_idx': end_idx}
 
+    # клик по графику — двигаем начало/конец
     if trigger_id == 'pollen-graph' and click_data is not None:
         clicked_x = click_data['points'][0]['x']
         clicked_date = pd.to_datetime(clicked_x)
@@ -475,10 +500,12 @@ def save_season(n_clicks, species_name, year, indices_data):
     i0, i1 = sorted((start_idx, end_idx))
     start_date = sub.loc[i0, 'Дата']
     end_date = sub.loc[i1, 'Дата']
+
     try:
-        save_bounds(species_name, year, start_date, end_date, season_bounds_path)
-    except PermissionError:
-        return "Cannot save: close season_bounds.csv and try again."
+        db_save_season_bounds(species_name, year, start_date, end_date)
+    except Exception as e:
+        return f"Error saving: {e}"
+
     return ""
 
 
@@ -524,7 +551,7 @@ def change_year(prev_clicks, next_clicks, current_year, current_species):
 
 
 if __name__ == '__main__':
-    app.run(debug=True, port=8051)
+    app.run(debug=True)
 
 
 # In[ ]:
